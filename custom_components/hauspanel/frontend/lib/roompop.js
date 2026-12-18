@@ -56,6 +56,25 @@ export function climateTiles(hass, climates, pick) {
   return { ring, tiles: rest.map((id) => ({ id, heat: heatOnly(hass, id), named: rest.length > 1 || heatOnly(hass, id) })) };
 }
 
+/** Find all camera entities belonging to an area (by entity area_id, device area_id, or model.security). */
+function areaCameraIds(ctx, area) {
+  const hass = ctx.hass;
+  const areaId = area.id;
+  const out = new Set();
+  for (const id of area.all || []) {
+    if (id.startsWith("camera.") && hass.states[id]) out.add(id);
+  }
+  for (const id of Object.keys(hass.states)) {
+    if (!id.startsWith("camera.")) continue;
+    const ent = hass.entities?.[id];
+    const dev = ent?.device_id ? hass.devices?.[ent.device_id] : null;
+    if (ent?.area_id === areaId || dev?.area_id === areaId || ctx.model?.areaOf?.[id] === areaId) {
+      out.add(id);
+    }
+  }
+  return [...out];
+}
+
 export function openRoomPopup(ctx, areaId) {
   const hass = ctx.hass;
   const area = ctx.model.areaById.get(areaId);
@@ -115,16 +134,21 @@ export function openRoomPopup(ctx, areaId) {
   const drawCams = () => {
     stopCams();
     camRow.replaceChildren();
-    const all = (area.all || []).filter((id) => id.startsWith("camera.") && ctx.hass.states[id]);
-    const extra = extraCameras(ctx.hass, all);
-    const { items, hidden } = ctx.settings.arrange(camC, all.filter((id) => !extra.has(id)),
+    const nativeCams = areaCameraIds(ctx, area);
+    const addedRoomCams = (ctx.settings.cont(`room:${areaId}`).added || []).filter((id) => id.startsWith("camera.") && ctx.hass.states[id]);
+    const arrangedRoomCams = arranged.filter((id) => id.startsWith("camera.") && ctx.hass.states[id]);
+    const addedCamCams = (ctx.settings.cont(camC).added || []).filter((id) => id.startsWith("camera.") && ctx.hass.states[id]);
+    const extra = extraCameras(ctx.hass, nativeCams);
+    const defaults = [...new Set([...nativeCams.filter((id) => !extra.has(id)), ...addedRoomCams, ...arrangedRoomCams, ...addedCamCams])];
+    const { items, hidden } = ctx.settings.arrange(camC, defaults,
       (id) => id.startsWith("camera.") && !!ctx.hass.states[id]);
     camRow.hidden = !items.length && !(ctx.editing && hidden.length);
-    camRow._sig = JSON.stringify(ctx.settings.cont(camC));
+    camRow._sig = JSON.stringify([ctx.settings.cont(camC), ctx.settings.cont(`room:${areaId}`)]);
     for (const id of items) {
       const cell = h("div", { class: "hp-rp-cam", role: "button", tabindex: "0", title: entityName(ctx.hass, id) });
       const vid = liveVideo(ctx, id);
       live.push(vid);
+      vid.update?.(ctx.hass);
       cell.append(vid, h("span", { class: "hp-rp-cam-name" }, entityName(ctx.hass, id)));
       cell.addEventListener("click", () => { if (!ctx.editing) ctx.openCamera(id); });
       if (ctx.editing) {
@@ -141,11 +165,11 @@ export function openRoomPopup(ctx, areaId) {
   };
   drawCams();
   // Bringing one back happens in a window of its own, so watch the stored list.
-  updaters.push(() => {
-    const sig = JSON.stringify(ctx.settings.cont(camC));
+  updaters.push((hs) => {
+    const sig = JSON.stringify([ctx.settings.cont(camC), ctx.settings.cont(`room:${areaId}`)]);
     if (sig !== camRow._sig) { camRow._sig = sig; drawCams(); }
+    for (const v of live) v.update?.(hs);
   });
-  for (const v of live) v.update?.(ctx.hass);
 
   // ---- hero: a temperature ring (target as arc, room temperature as a dot), glowing warm while heating
   const START = 135;
@@ -441,7 +465,7 @@ export function openRoomPopup(ctx, areaId) {
   // ---- everything else the room page shows (vacuum, valves, locks, sensors …) as its normal tiles
   const known = new Set([...lights, ...lightGroups, ...shades, ...covers, ...switches, ...locks, ...players, ...powerDevs, ...(climate ? [climate] : [])]);
   // The room's own temperature is already the big number on top.
-  const rest = tiles.filter((id) => !known.has(id) && domainOf(id) !== "climate" && id !== area.temperature);
+  const rest = tiles.filter((id) => !known.has(id) && domainOf(id) !== "climate" && domainOf(id) !== "camera" && id !== area.temperature);
   if (rest.length) {
     const list = section("mdi:dots-grid", t("rp_other"), "", () => t("rp_n_items", { n: rest.length }), "other");
     for (const id of rest) {
@@ -718,9 +742,12 @@ function openRoomEdit(ctx, areaId, cats, onDone) {
   const hass = ctx.hass;
   const area = ctx.model.areaById.get(areaId);
   const C = `room:${areaId}`;
+  const camC = `room:${areaId}:cams`;
   const SPECIAL = /^(app|prn|car|pol|bel|hpu|net|bby|wbx):/;
+  const snap = () => JSON.stringify([ctx.settings.cont(C), ctx.settings.cont(camC), ctx.settings.cont(`room:${areaId}:pres`), ctx.settings.s.roomOpen?.[areaId], ctx.settings.s.roomPower?.[areaId], ctx.settings.s.roomClimate?.[areaId]]);
+  const initialSnap = snap();
   let changed = false;
-  const sheet = openSheet(ctx, { title: t("rp_customise"), subtitle: area.name, cls: "qsheet ov-room-edit", onClose: () => { if (changed) onDone(); } });
+  const sheet = openSheet(ctx, { title: t("rp_customise"), subtitle: area.name, cls: "qsheet ov-room-edit", onClose: () => { if (changed || snap() !== initialSnap) onDone(); } });
   const list = h("div", { class: "hp-qlist" });
   // Cameras of the room, and what its presence badge listens to: both are lists of entities that
   // are either in or out, so both are drawn the same way (A209).
@@ -769,8 +796,33 @@ function openRoomEdit(ctx, areaId, cats, onDone) {
     });
   };
   const camBox = h("div", { class: "hp-qlist" });
-  const camIds = (area.all || []).filter((id) => id.startsWith("camera.") && ctx.hass.states[id]);
-  if (camIds.length) eyeList(camBox, `room:${areaId}:cams`, camIds.map((id) => ({ ids: [id], name: entityName(ctx.hass, id), icon: "mdi:cctv", sub: "" })));
+  const getCamIds = () => [...new Set([
+    ...areaCameraIds(ctx, area),
+    ...(ctx.settings.cont(C).added || []),
+    ...(ctx.settings.cont(camC).added || [])
+  ])].filter((id) => id.startsWith("camera.") && ctx.hass.states[id]);
+  const camLabel = h("div", { class: "hp-label hp-ov-label" }, t("cameras"));
+  const camHint = h("p", { class: "hp-muted small" }, t("rp_cams_hint"));
+  const addCamRow = h("div", { class: "hp-qrow", role: "button" },
+    h("span", { class: "hp-qrow-ic" }, icon("mdi:plus")),
+    h("div", { class: "hp-qrow-text" }, h("b", {}, t("cameras")), h("small", {}, t("add_devices"))),
+    icon("mdi:chevron-right"));
+  const drawCamsEdit = () => {
+    const ids = getCamIds();
+    if (ids.length) {
+      eyeList(camBox, camC, ids.map((id) => ({ ids: [id], name: entityName(ctx.hass, id), icon: "mdi:cctv", sub: "" })));
+      camBox.append(addCamRow);
+    } else {
+      camBox.replaceChildren(addCamRow);
+    }
+  };
+  addCamRow.addEventListener("click", () => {
+    roomCamDialog(ctx, areaId, camC, () => {
+      changed = true;
+      setTimeout(drawCamsEdit, 50);
+    });
+  });
+  drawCamsEdit();
   const presBox = h("div", { class: "hp-qlist" });
   const presIds = presenceSources(ctx.hass, area);
   const presRows = byDevice(presIds, "mdi:account-eye-outline");
@@ -813,7 +865,7 @@ function openRoomEdit(ctx, areaId, cats, onDone) {
         h("div", { class: "hp-qrow-text" }, h("b", { title: l.name }, l.name), h("small", {}, l.sub),
           chip || tapC || askC ? h("div", { class: "hp-qrow-chips" }, chip, tapC, askC) : null), eye);
     };
-    const visible = items.filter((k) => !parts.has(k) && !k.startsWith("sep:"));
+    const visible = items.filter((k) => !parts.has(k) && !k.startsWith("sep:") && !k.startsWith("camera."));
     const shownBox = h("div", { class: "hp-qlist-sort editing" }, ...visible.map((k) => row(k, true)));
     sortable(shownBox, { handle: ".hp-handle", axis: "y", onDrop: (keys) => {
       changed = true;
@@ -822,7 +874,7 @@ function openRoomEdit(ctx, areaId, cats, onDone) {
     list.replaceChildren(
       h("div", { class: "hp-label hp-ov-label" }, t("rp_shown"), h("span", { class: "hp-count" }, String(visible.length))),
       shownBox,
-      ...(hidden.length ? [h("div", { class: "hp-label hp-ov-label" }, t("rp_hidden"), h("span", { class: "hp-count" }, String(hidden.length))), ...hidden.map((k) => row(k, false))] : []));
+      ...(hidden.filter((k) => !k.startsWith("camera.")).length ? [h("div", { class: "hp-label hp-ov-label" }, t("rp_hidden"), h("span", { class: "hp-count" }, String(hidden.filter((k) => !k.startsWith("camera.")).length))), ...hidden.filter((k) => !k.startsWith("camera.")).map((k) => row(k, false))] : []));
   };
   const add = h("button", { class: "hp-btn primary" }, icon("mdi:plus"), h("span", {}, t("add_devices")));
   add.addEventListener("click", () => { changed = true; ctx.openAdd(C, roomItems(ctx, area)); });
@@ -905,12 +957,61 @@ function openRoomEdit(ctx, areaId, cats, onDone) {
     ...(cats.length ? [h("div", { class: "hp-label hp-ov-label" }, t("rp_open_default")), openBox] : []),
     h("div", { class: "hp-label hp-ov-label" }, t("rp_power")), h("p", { class: "hp-muted small" }, t("rp_power_hint")), powerBox,
     ...(climates.length > 1 ? [h("div", { class: "hp-label hp-ov-label" }, t("room_climate")), h("p", { class: "hp-muted small" }, t("room_climate_hint")), climBox] : []),
-    ...(camIds.length ? [h("div", { class: "hp-label hp-ov-label" }, t("cameras")), h("p", { class: "hp-muted small" }, t("rp_cams_hint")), camBox] : []),
+    camLabel, camHint, camBox,
     ...(presRows.length > 1 ? [h("div", { class: "hp-label hp-ov-label" }, t("rp_motion")), h("p", { class: "hp-muted small" }, t("rp_pres_hint")), presBox] : []),
     list, h("div", { class: "hp-sheet-actions hp-app-foot" }, add, done));
   draw();
   // Devices added through the add dialog show up here as soon as the settings change.
-  sheet.updaters.push(() => { const sig = JSON.stringify(ctx.settings.cont(C)); if (sig !== sheet._sig) { sheet._sig = sig; draw(); } });
+  sheet.updaters.push(() => { const sig = JSON.stringify([ctx.settings.cont(C), ctx.settings.cont(camC)]); if (sig !== sheet._sig) { sheet._sig = sig; draw(); drawCamsEdit(); } });
+}
+
+/** Add or remove any camera entity in Home Assistant to/from this room's camera strip. */
+function roomCamDialog(ctx, areaId, camC, done) {
+  const hass = ctx.hass;
+  const area = ctx.model.areaById.get(areaId);
+  const sheet = openSheet(ctx, { title: t("cameras"), subtitle: area?.name, cls: "small" });
+  const search = h("input", { class: "hp-input", type: "search", placeholder: t("search") });
+  const list = h("div", { class: "hp-add-list" });
+  const nativeSet = new Set(area ? areaCameraIds(ctx, area) : []);
+  const allCams = Object.keys(hass.states)
+    .filter((id) => id.startsWith("camera."))
+    .map((id) => ({ id, here: nativeSet.has(id) }))
+    .sort((a, b) => (a.here === b.here ? 0 : a.here ? -1 : 1));
+  const render = () => {
+    const q = search.value.trim().toLowerCase();
+    const full = (id) => String(hass.states[id]?.attributes.friendly_name || entityName(hass, id));
+    const curSet = new Set([
+      ...(ctx.settings.cont(camC).added || []),
+      ...nativeSet
+    ].filter((id) => !(ctx.settings.cont(camC).hidden || []).includes(id)));
+    const hits = allCams.filter((x) => !q || `${full(x.id)} ${x.id}`.toLowerCase().includes(q));
+    const rows = [];
+    let head = null;
+    for (const x of hits) {
+      const g = x.here ? area?.name || "" : t("other");
+      if (g !== head) { head = g; rows.push(h("div", { class: "hp-add-group" }, g)); }
+      const st = hass.states[x.id];
+      const there = curSet.has(x.id);
+      const row = h("button", { class: `hp-add-row ${there ? "there" : ""}` }, h("div", { class: "hp-tile-icon" }, icon("mdi:cctv")),
+        h("div", { class: "hp-add-text" }, h("div", {}, full(x.id)), h("small", {}, `${x.id} · ${fmtState(hass, st) || st?.state || ""}`)),
+        icon(there ? "mdi:check" : "mdi:plus"));
+      row.addEventListener("click", () => {
+        if (there) {
+          ctx.settings.hide(camC, x.id);
+        } else {
+          ctx.settings.unhide(camC, x.id);
+          if (!nativeSet.has(x.id)) ctx.settings.add(camC, x.id, [...nativeSet]);
+        }
+        sheet.close();
+        done?.();
+      });
+      rows.push(row);
+    }
+    list.replaceChildren(...(rows.length ? rows : [h("div", { class: "hp-empty" }, t("nothing_found"))]));
+  };
+  search.addEventListener("input", render);
+  render();
+  sheet.body.append(search, list);
 }
 
 /** Keep (or with null drop, back to automatic) the thermostat in a room's ring in the house setting roomClimate. */
