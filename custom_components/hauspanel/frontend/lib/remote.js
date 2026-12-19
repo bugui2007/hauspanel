@@ -126,8 +126,8 @@ async function buildUniversalRemoteCard(ctx, entityId) {
   }
 
   const cfgRes = await ctx.hass.callWS({
-    type: "config/script/config",
-    entity_id: "remoto_universal_por_area_popup",
+    type: "script/config",
+    entity_id: "script.remoto_universal_por_area_popup",
   });
   const seq = cfgRes?.config?.sequence || cfgRes?.sequence || [];
   const popupStep = seq.find((s) => s?.data?.content);
