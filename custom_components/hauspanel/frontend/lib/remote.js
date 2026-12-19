@@ -150,6 +150,25 @@ function touchpad(press) {
  * cannot do is hidden.
  */
 export function remoteView(ctx, entityId, rc) {
+  if (rc?.platform === "grandbeing_mx1616") {
+    const ent = ctx.hass?.entities?.[entityId];
+    const dev = ent?.device_id ? ctx.hass?.devices?.[ent.device_id] : null;
+    const areaId = ent?.area_id || dev?.area_id || ctx.model?.areaOf?.[entityId];
+    const openUniversalRemote = () => {
+      if (areaId) {
+        ctx.hass.callService("script", "remoto_universal_por_area_popup", { area: areaId });
+      }
+    };
+    const btn = h("button", { class: "hp-btn primary" }, icon("mdi:remote-tv"), h("span", {}, "Abrir Control Remoto"));
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openUniversalRemote();
+    });
+    const el = h("div", { class: "hp-rc", style: "display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px 12px;gap:12px;" }, btn);
+    el.update = () => {};
+    setTimeout(openUniversalRemote, 0);
+    return el;
+  }
   const call = (svc, data = {}) => ctx.hass.callService("media_player", svc, { entity_id: entityId, ...data });
   const press = (key) => sendKey(ctx.hass, rc, key);
 
