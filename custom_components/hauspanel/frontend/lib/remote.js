@@ -113,24 +113,60 @@ function touchpad(press) {
   for (const ev of ["pointerup", "pointercancel"]) el.addEventListener(ev, end);
   return el;
 }
+async function buildUniversalRemoteCard(ctx, entityId) {
+  const ent = ctx.hass?.entities?.[entityId];
+  const dev = ent?.device_id ? ctx.hass?.devices?.[ent.device_id] : null;
+  const areaId = ent?.area_id || dev?.area_id || ctx.model?.areaOf?.[entityId] || "";
+
+  if (areaId && ctx.hass?.states?.["input_text.area_activa_remoto"]) {
+    ctx.hass.callService("input_text", "set_value", {
+      entity_id: "input_text.area_activa_remoto",
+      value: areaId,
+    });
+  }
+
+  const cfgRes = await ctx.hass.callWS({
+    type: "config/script/config",
+    entity_id: "remoto_universal_por_area_popup",
+  });
+  const seq = cfgRes?.config?.sequence || cfgRes?.sequence || [];
+  const popupStep = seq.find((s) => s?.data?.content);
+  if (!popupStep?.data?.content) {
+    throw new Error("No se encontró content en remoto_universal_por_area_popup");
+  }
+
+  const rawJson = JSON.stringify(popupStep.data.content)
+    .replace(/\{\{\s*area\s*\}\}/g, areaId)
+    .replace(/'\s*~\s*area\s*~\s*'/g, areaId);
+  const cardConfig = JSON.parse(rawJson);
+
+  const helpers = await window.loadCardHelpers();
+  const cardEl = await helpers.createCardElement(cardConfig);
+  cardEl.hass = ctx.hass;
+  return cardEl;
+}
+
 export function remoteView(ctx, entityId, rc) {
   if (rc?.platform === "grandbeing_mx1616") {
-    const ent = ctx.hass?.entities?.[entityId];
-    const dev = ent?.device_id ? ctx.hass?.devices?.[ent.device_id] : null;
-    const areaId = ent?.area_id || dev?.area_id || ctx.model?.areaOf?.[entityId];
-    const openUniversalRemote = () => {
-      if (areaId) {
-        ctx.hass.callService("script", "remoto_universal_por_area_popup", { area: areaId });
-      }
-    };
-    const btn = h("button", { class: "hp-btn primary" }, icon("mdi:remote-tv"), h("span", {}, "Abrir Control Remoto"));
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openUniversalRemote();
+    const el = h("div", {
+      class: "hp-rc",
+      style: "width:100%;max-width:440px;margin:0 auto;padding:8px 4px;",
     });
-    const el = h("div", { class: "hp-rc", style: "display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px 12px;gap:12px;" }, btn);
-    el.update = () => {};
-    setTimeout(openUniversalRemote, 0);
+    let cardEl = null;
+    el.update = (hs) => {
+      if (cardEl) cardEl.hass = hs;
+    };
+    buildUniversalRemoteCard(ctx, entityId)
+      .then((c) => {
+        cardEl = c;
+        cardEl.hass = ctx.hass;
+        el.replaceChildren(cardEl);
+      })
+      .catch((err) => {
+        el.replaceChildren(
+          h("div", { class: "hp-sub", style: "padding:16px;text-align:center;" }, String(err.message || err))
+        );
+      });
     return el;
   }
 
