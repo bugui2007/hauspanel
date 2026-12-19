@@ -12,10 +12,6 @@ import { t } from "./i18n.js";
 export const PLATFORM_KEYS = {
   apple_tv: { up: "up", down: "down", left: "left", right: "right", ok: "select", back: "menu", home: "home", menu: "top_menu" },
   androidtv_remote: { up: "DPAD_UP", down: "DPAD_DOWN", left: "DPAD_LEFT", right: "DPAD_RIGHT", ok: "DPAD_CENTER", back: "BACK", home: "HOME", menu: "MENU" },
-  // Fire TV and other Android boxes over the Android Debug Bridge. The integration does bring a
-  // remote entity along (PLATFORMS = [MEDIA_PLAYER, REMOTE], read at 2024.7.0), and its send_command
-  // turns a name from the androidtv package's KEYS into "input keyevent <code>". Only names out of
-  // that list belong here: anything else is passed on as a shell command, and a typo would run (#116).
   androidtv: { up: "UP", down: "DOWN", left: "LEFT", right: "RIGHT", ok: "CENTER", back: "BACK", home: "HOME", menu: "MENU" },
   roku: { up: "up", down: "down", left: "left", right: "right", ok: "select", back: "back", home: "home", menu: "info" },
   samsungtv: { up: "KEY_UP", down: "KEY_DOWN", left: "KEY_LEFT", right: "KEY_RIGHT", ok: "KEY_ENTER", back: "KEY_RETURN", home: "KEY_HOME", menu: "KEY_MENU" },
@@ -38,13 +34,6 @@ export const TAP_PX = 10;
 const PAD = [["up", "mdi:chevron-up", "rc_up"], ["left", "mdi:chevron-left", "rc_left"], ["right", "mdi:chevron-right", "rc_right"], ["down", "mdi:chevron-down", "rc_down"]];
 const NAV = [["back", "mdi:arrow-u-left-top", "back"], ["home", "mdi:home-outline", "rc_home"], ["menu", "mdi:menu", "menu"]];
 
-/**
- * What a swipe on the touchpad means: the arrow of its main direction, one per `step` of travel,
- * and what is left over for the next move (`rest`, on the main axis). `tap` says the finger
- * barely moved, which stands for OK.
- *
- * Only the main direction counts, so a slightly crooked swipe to the right stays "right".
- */
 export function swipeKeys(dx, dy, step = SWIPE_PX) {
   const sideways = Math.abs(dx) >= Math.abs(dy);
   const main = sideways ? dx : dy;
@@ -54,16 +43,6 @@ export function swipeKeys(dx, dy, step = SWIPE_PX) {
   return { key, count, rest: main - Math.sign(main) * count * step, tap: false };
 }
 
-/**
- * The remote that belongs to a media player, or null when there is none (then the popup shows
- * the player alone, as before).
- *
- * - A `remote.*` entity on the same device, from an integration we know: its own send_command.
- * - An LG TV (`webostv`) has no remote entity; there the player itself takes `webostv.button`.
- *
- * An entity that is in the registry but has no state is skipped: it is disabled or gone, and
- * sending to it would do nothing.
- */
 export function remoteFor(hass, mediaPlayerId) {
   const reg = hass?.entities?.[mediaPlayerId];
   if (!reg) return null;
@@ -75,12 +54,10 @@ export function remoteFor(hass, mediaPlayerId) {
       return { type: "remote", entity: id, platform: e.platform, keys };
     }
   }
-  // LG: no remote entity of its own, the service sits on the player.
   if (reg.platform === "webostv") return { type: "webostv", entity: mediaPlayerId, platform: "webostv", keys: PLATFORM_KEYS.webostv };
   return null;
 }
 
-/** Sends one button. Returns what the service call returns, or null for a button this platform has not got. */
 export function sendKey(hass, rc, key) {
   const cmd = rc?.keys?.[key];
   if (!cmd) return null;
@@ -89,11 +66,6 @@ export function sendKey(hass, rc, key) {
     : hass.callService("remote", "send_command", { entity_id: rc.entity, command: cmd });
 }
 
-/**
- * The touchpad: swiping moves, a short tap is OK. Pointer events with capture, so a swipe that
- * leaves the pad still counts; the styles add `touch-action: none` so the popup does not scroll
- * along. While the finger lies still after a swipe, the last direction repeats like a held arrow.
- */
 function touchpad(press) {
   const el = h("div", { class: "hp-rc-touch", role: "button", "aria-label": t("rc_touch_hint") },
     icon("mdi:gesture-swipe", "hp-rc-touch-ic"));
@@ -107,7 +79,7 @@ function touchpad(press) {
     e.stopPropagation();
     e.preventDefault();
     stop();
-    try { el.setPointerCapture?.(e.pointerId); } catch { /* not every pointer can be captured */ }
+    try { el.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
     accX = accY = travel = 0;
     sent = false;
     down = true;
@@ -128,7 +100,6 @@ function touchpad(press) {
     if (!g.count) return;
     for (let i = 0; i < g.count; i++) press(g.key);
     sent = true;
-    // Only what is left over on the main axis carries over into the next move.
     if (g.key === "left" || g.key === "right") { accX = g.rest; accY = 0; } else { accY = g.rest; accX = 0; }
     repeat(g.key);
   });
@@ -142,13 +113,6 @@ function touchpad(press) {
   for (const ev of ["pointerup", "pointercancel"]) el.addEventListener(ev, end);
   return el;
 }
-
-/**
- * The remote itself: one column on every screen, like a real remote. From the top the touchpad
- * (or the arrow pad instead), then back/home/menu, then playback, volume and the sources.
- * Volume, source and playback go through the media player, like in the player view; what the player
- * cannot do is hidden.
- */
 export function remoteView(ctx, entityId, rc) {
   if (rc?.platform === "grandbeing_mx1616") {
     const ent = ctx.hass?.entities?.[entityId];
@@ -169,10 +133,10 @@ export function remoteView(ctx, entityId, rc) {
     setTimeout(openUniversalRemote, 0);
     return el;
   }
+
   const call = (svc, data = {}) => ctx.hass.callService("media_player", svc, { entity_id: entityId, ...data });
   const press = (key) => sendKey(ctx.hass, rc, key);
 
-  // An arrow repeats while it is held; a tap sends exactly one.
   const arrow = (key, ic, label) => {
     const b = h("button", { class: "hp-round", "aria-label": t(label), title: t(label) }, icon(ic));
     let timer = null;
@@ -216,7 +180,6 @@ export function remoteView(ctx, entityId, rc) {
   const next = roundBtn("mdi:skip-next", t("next"), () => call("media_next_track"));
   const playBox = h("div", { class: "hp-rc-row hp-rc-play" }, prev, play, next);
 
-  // Touchpad or arrow pad, kept per player and per screen. Without a setting the touchpad wins.
   const hint = h("div", { class: "hp-sub hp-rc-hint" }, t("rc_touch_hint"));
   const seg = h("div", { class: "hp-seg hp-rc-pick" });
   let mode = ctx.settings.device.remotePad?.[entityId] === "pad" ? "pad" : "touch";
